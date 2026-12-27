@@ -1,0 +1,30 @@
+"""Names of the audited actions (FR-076a)."""
+
+from enum import StrEnum
+
+
+class Action(StrEnum):
+    SIGN_IN = "sign-in"
+    SIGN_OUT = "sign-out"
+    PASSWORD_CHANGE = "password-change"
+    OPERATION_REFUSED = "operation-refused"
+    IDENTITY_LOOKUP = "identity-lookup"
+    DUPLICATE_BLOCKED = "duplicate-blocked"
+    JOB_REFUSED = "job-refused"
+    TRANSACTION_FAILED = "transaction-failed"
+    TRANSACTION_RETRY = "transaction-retry"
+    VERIFICATION_MISMATCH = "verification-mismatch"
+    CHAIN_CHECK = "chain-check"
+    MODEL_DOWNLOAD = "model-download"
+    METRICS_DOWNLOAD = "metrics-download"
+    ACCOUNT_CREATE = "account-create"
+    ACCOUNT_SUSPEND = "account-suspend"
+    ACCOUNT_REACTIVATE = "account-reactivate"
+    NODE_REGISTER = "node-register"
+    NODE_DEACTIVATE = "node-deactivate"
+    TEMPLATE_CREATE = "license-template-create"
+    TEMPLATE_RETIRE = "license-template-retire"
+    SUBJECT_AREA_CHANGE = "subject-area-change"
+    SETTING_CHANGE = "setting-change"
+    EVALUATION_START = "evaluation-start"
+    DATA_EXPORT = "data-export"
