@@ -1,0 +1,317 @@
+# The whole platform on one computer. Start it with `python3 deploy/setup.py`, which writes the
+# settings to deploy/.env, prepares the data and creates demo accounts.
+#
+# Only the web application is published, and only on this computer.
+
+name: provenance-platform
+
+x-hardened: &hardened
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs: [/tmp]
+
+x-api: &api
+  <<: *hardened
+  build: ..
+  image: provenance/api
+  environment: &api-environment
+    DATABASE_URL: postgresql+pg8000://platform:${POSTGRES_PASSWORD:?}@database:5432/platform
+    CHAIN_RPC_URL: http://chain:8545
+    CONTRACT_ADDRESS_FILE: /data/contract/address
+    PLATFORM_PRIVATE_KEY: ${PLATFORM_PRIVATE_KEY:?}
+    NODE_KEY_ENCRYPTION_KEY: ${NODE_KEY_ENCRYPTION_KEY:?}
+    JOB_TOKEN_PRIVATE_KEY_FILE: /data/signing-key/private.pem
+    AGGREGATION_URL: http://aggregation:7000
+    AGGREGATION_KEY: ${AGGREGATION_KEY:?}
+    AGGREGATION_FLOWER_ADDRESS: aggregation:8080
+    EVALUATOR_URL: http://evaluator:7000
+    EVALUATOR_KEY: ${EVALUATOR_KEY:?}
+    ARTIFACT_DIR: /data/artifacts
+    CLOCK_OFFSET_SECONDS: ${CLOCK_OFFSET_SECONDS:-0}
+  volumes: &api-volumes
+    - contract:/data/contract:ro
+    - signing-key:/data/signing-key:ro
+    - artifacts:/data/artifacts
+  networks: [data, training]
+
+x-training: &training
+  <<: *hardened
+  build: ../../federated-learning
+  image: provenance/training
+  networks: [training]
+
+x-node: &node
+  <<: *training
+  # Decrypted data exists only in this memory folder, during a job.
+  tmpfs:
+    - /tmp
+    - /work:uid=10001,mode=0700,size=256m
+  depends_on:
+    job-keys: { condition: service_completed_successfully }
+    contract: { condition: service_completed_successfully }
+  # Every address of these services needs a key, so any answer, even a refusal, means "running".
+  healthcheck: &http-health
+    test: ["CMD", "python", "-c", "import http.client as h; c = h.HTTPConnection('127.0.0.1', 7000, timeout=3); c.request('GET', '/health'); c.getresponse()"]
+    interval: 5s
+    timeout: 5s
+    retries: 12
+
+x-node-environment: &node-environment
+  BACKEND_PUBLIC_KEY_FILE: /data/public-key/public.pem
+  DATASET_DIR: /data/datasets
+  RESULT_DIR: /data/results/models
+  JOB_LOG_FILE: /data/results/jobs.log
+  WORK_DIR: /work
+  CHAIN_RPC_URL: http://chain:8545
+  CONTRACT_ADDRESS_FILE: /data/contract/address
+  CLOCK_OFFSET_SECONDS: ${CLOCK_OFFSET_SECONDS:-0}
+
+services:
+  web:
+    <<: *hardened
+    build: ../../web
+    image: provenance/web
+    environment:
+      API_URL: http://api:8000
+    ports: ["127.0.0.1:${WEB_PORT:-3000}:3000"]
+    networks: [public, data]
+    depends_on:
+      api: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/').then(r => process.exit(r.ok ? 0 : 1))"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  api:
+    <<: *api
+    command:
+      # The address of the visitor comes from the web application, the only caller of this service.
+      - uvicorn
+      - app.main:create_app
+      - --factory
+      - --host=0.0.0.0
+      - --port=8000
+      - --proxy-headers
+      - --forwarded-allow-ips=*
+    depends_on: &api-dependencies
+      migrate: { condition: service_completed_successfully }
+      job-keys: { condition: service_completed_successfully }
+      contract: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as r; r.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  worker:
+    <<: *api
+    command: [python, -m, app.worker]
+    depends_on: *api-dependencies
+
+  # Runs once at every start: brings the database up to date and adds the reference data.
+  migrate:
+    <<: *api
+    restart: "no"
+    command: [sh, -c, "alembic upgrade head && python -m app.install"]
+    environment:
+      <<: *api-environment
+      ADMIN_NAME: ${ADMIN_NAME:?}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:?}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?}
+    networks: [data]
+    depends_on:
+      database: { condition: service_healthy }
+
+  # Runs once: creates the key pair that signs job tokens.
+  job-keys:
+    <<: *hardened
+    build: ..
+    image: provenance/api
+    restart: "no"
+    command: [python, -m, app.job_keys, /data/signing-key/private.pem, /data/public-key/public.pem]
+    network_mode: none
+    volumes:
+      - signing-key:/data/signing-key
+      - public-key:/data/public-key
+
+  database:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: platform
+      POSTGRES_DB: platform
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+    volumes: [database:/var/lib/postgresql/data]
+    networks: [data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "platform"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  chain:
+    <<: *hardened
+    build: ../../contracts
+    image: provenance/chain
+    environment:
+      PLATFORM_PRIVATE_KEY: ${PLATFORM_PRIVATE_KEY:?}
+    tmpfs: [/tmp, "/home/node:uid=1000"]
+    volumes: [chain:/data]
+    networks: [training]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8545', {method: 'POST', headers: {'content-type': 'application/json'}, body: '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_chainId\",\"params\":[]}'}).then(r => process.exit(r.ok ? 0 : 1))"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+
+  # Runs once at every start: deploys the contract if the chain does not have it yet.
+  contract:
+    <<: *hardened
+    image: provenance/chain
+    restart: "no"
+    command: [npm, run, --silent, deploy]
+    environment:
+      CHAIN_RPC_URL: http://chain:8545
+      CONTRACT_ADDRESS_FILE: /data/address
+      PLATFORM_PRIVATE_KEY: ${PLATFORM_PRIVATE_KEY:?}
+    tmpfs: [/tmp, "/home/node:uid=1000"]
+    volumes: [contract:/data]
+    networks: [training]
+    depends_on:
+      chain: { condition: service_healthy }
+
+  aggregation:
+    <<: *training
+    command: [uvicorn, aggregation.app:create_app, --factory, --host=0.0.0.0, --port=7000]
+    environment:
+      AGGREGATION_KEY: ${AGGREGATION_KEY:?}
+      BACKEND_PUBLIC_KEY_FILE: /data/public-key/public.pem
+      RESULT_DIR: /data/results
+      CLOCK_OFFSET_SECONDS: ${CLOCK_OFFSET_SECONDS:-0}
+    volumes:
+      - public-key:/data/public-key:ro
+      - aggregation-results:/data/results
+    depends_on:
+      job-keys: { condition: service_completed_successfully }
+    healthcheck: *http-health
+
+  evaluator:
+    <<: *training
+    command: [uvicorn, evaluator.app:create_app, --factory, --host=0.0.0.0, --port=7000]
+    environment:
+      EVALUATOR_KEY: ${EVALUATOR_KEY:?}
+      EVALUATION_DATA_DIR: /data/evaluation
+      EVALUATION_RESULT_DIR: /data/results
+    volumes:
+      - evaluation-data:/data/evaluation:ro
+      - evaluation-results:/data/results
+    healthcheck: *http-health
+
+  # Five data-owner nodes. Each one has its own dataset volume and its own keys. Nodes 4 and 5
+  # start only with `--profile five-nodes`.
+  node-1:
+    <<: *node
+    environment:
+      <<: *node-environment
+      NODE_ID: ${NODE_1_ID:?}
+      NODE_API_KEY: ${NODE_1_API_KEY:?}
+      DATASET_KEY: ${NODE_1_DATASET_KEY:?}
+    volumes:
+      - public-key:/data/public-key:ro
+      - contract:/data/contract:ro
+      - node-1-datasets:/data/datasets
+      - node-1-results:/data/results
+  node-2:
+    <<: *node
+    environment:
+      <<: *node-environment
+      NODE_ID: ${NODE_2_ID:?}
+      NODE_API_KEY: ${NODE_2_API_KEY:?}
+      DATASET_KEY: ${NODE_2_DATASET_KEY:?}
+    volumes:
+      - public-key:/data/public-key:ro
+      - contract:/data/contract:ro
+      - node-2-datasets:/data/datasets
+      - node-2-results:/data/results
+  node-3:
+    <<: *node
+    environment:
+      <<: *node-environment
+      NODE_ID: ${NODE_3_ID:?}
+      NODE_API_KEY: ${NODE_3_API_KEY:?}
+      DATASET_KEY: ${NODE_3_DATASET_KEY:?}
+    volumes:
+      - public-key:/data/public-key:ro
+      - contract:/data/contract:ro
+      - node-3-datasets:/data/datasets
+      - node-3-results:/data/results
+  node-4:
+    <<: *node
+    profiles: [five-nodes]
+    environment:
+      <<: *node-environment
+      NODE_ID: ${NODE_4_ID:?}
+      NODE_API_KEY: ${NODE_4_API_KEY:?}
+      DATASET_KEY: ${NODE_4_DATASET_KEY:?}
+    volumes:
+      - public-key:/data/public-key:ro
+      - contract:/data/contract:ro
+      - node-4-datasets:/data/datasets
+      - node-4-results:/data/results
+  node-5:
+    <<: *node
+    profiles: [five-nodes]
+    environment:
+      <<: *node-environment
+      NODE_ID: ${NODE_5_ID:?}
+      NODE_API_KEY: ${NODE_5_API_KEY:?}
+      DATASET_KEY: ${NODE_5_DATASET_KEY:?}
+    volumes:
+      - public-key:/data/public-key:ro
+      - contract:/data/contract:ro
+      - node-5-datasets:/data/datasets
+      - node-5-results:/data/results
+
+  # Used only by the setup script: downloads the experiment's data and divides it.
+  prepare-data:
+    <<: *training
+    profiles: [setup]
+    restart: "no"
+    command: [python, -m, scripts.prepare_data, --folder, /data]
+    networks: [public]
+    volumes:
+      - evaluation-data:/data/evaluation
+      - plain-parts:/data/parts
+
+volumes:
+  database:
+  chain:
+  contract:
+  signing-key:
+  public-key:
+  artifacts:
+  aggregation-results:
+  evaluation-data:
+  evaluation-results:
+  # Plain copies between download and encryption. The setup script empties it.
+  plain-parts:
+  node-1-datasets:
+  node-1-results:
+  node-2-datasets:
+  node-2-results:
+  node-3-datasets:
+  node-3-results:
+  node-4-datasets:
+  node-4-results:
+  node-5-datasets:
+  node-5-results:
+
+networks:
+  public:
+  data:
+    internal: true
+  training:
+    internal: true

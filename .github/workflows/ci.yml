@@ -1,0 +1,36 @@
+name: CI
+on:
+  push: { branches: [main] }
+  pull_request:
+permissions: { contents: read }
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env: { POSTGRES_PASSWORD: test, POSTGRES_DB: test }
+        ports: ["55432:5432"]
+        options: --health-cmd pg_isready --health-interval 3s --health-retries 20
+    steps:
+      - uses: actions/checkout@v5
+        with: { path: api }
+      # The live-chain test runs the real contract. A change to both repositories uses one branch
+      # name in both. Without such a branch, main is used.
+      - name: Get the contracts
+        env:
+          BRANCH: ${{ github.head_ref || 'main' }}
+          URL: https://github.com/dataset-provenance-platform/contracts.git
+        run: git clone --depth 1 --branch "$BRANCH" "$URL" contracts || git clone --depth 1 "$URL" contracts
+      - uses: actions/setup-node@v5
+        with: { node-version: 24 }
+      - run: npm ci && npx hardhat build
+        working-directory: contracts
+      - uses: astral-sh/setup-uv@v7
+      - run: uv sync --frozen
+        working-directory: api
+      - run: uv run ruff check . && uv run ruff format --check .
+        working-directory: api
+      - run: uv run pytest -n 4
+        working-directory: api
