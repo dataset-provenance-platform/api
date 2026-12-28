@@ -11,6 +11,8 @@ class Event(StrEnum):
     REQUEST_WITHDRAWN = "request-withdrawn"
     REQUEST_DECIDED = "request-decided"
     REQUEST_ENDED = "request-ended"
+    MODEL_RECEIVED = "model-received"
+    MODEL_DECIDED = "model-decided"
     JOB_STARTED_ON_DATASET = "job-started-on-dataset"
     JOB_STATE = "job-state"
     DATASET_UNAVAILABLE = "dataset-unavailable"
