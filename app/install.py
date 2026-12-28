@@ -16,7 +16,7 @@ from app.core.states import TrainingMode
 from app.modules.accounts.schemas import AdministratorCreation
 from app.modules.admin.schemas import SubjectAreaCreation
 from app.modules.jobs.models import TrainingTemplate
-from app.modules.jobs.templates import BOUNDS, INSTALLED
+from app.modules.jobs.templates import INSTALLED
 from app.modules.licenses.defaults import DEFAULT_TEMPLATES
 from app.modules.licenses.models import LicenseTemplateVersion
 
@@ -43,7 +43,7 @@ def install_reference_data(context: Context) -> None:
     for installed in INSTALLED:
         if session.get(TrainingTemplate, installed["id"]) is None:
             modes = [mode.value for mode in TrainingMode]
-            session.add(TrainingTemplate(**installed, modes=modes, bounds=BOUNDS, active=True))
+            session.add(TrainingTemplate(**installed, modes=modes, active=True))
     for code, name in SUBJECT_AREAS:
         if services.admin.subject_area(code) is None:
             services.admin.add_subject_area(SubjectAreaCreation(code=code, name=name))

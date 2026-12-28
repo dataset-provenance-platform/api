@@ -1,4 +1,4 @@
-"""Access to the provenance smart contract."""
+"""Access to the platform's smart contracts."""
 
 import json
 from collections.abc import Iterator
@@ -10,6 +10,7 @@ from typing import Any, Protocol
 import requests
 from eth_account import Account
 from web3 import HTTPProvider, Web3
+from web3.contract import Contract
 from web3.exceptions import (
     ContractCustomError,
     ContractLogicError,
@@ -19,10 +20,16 @@ from web3.exceptions import (
 
 from app.core.states import ChainEvent
 
-ABI = json.loads((Path(__file__).parent / "provenance_registry.abi.json").read_text())
+
+def _abi(name: str) -> list[dict[str, Any]]:
+    return json.loads((Path(__file__).parent / f"{name}.abi.json").read_text())
+
+
+REGISTRY_ABI, MODELS_ABI = _abi("provenance_registry"), _abi("model_approvals")
 
 DATASET_STATUS = {"Active": 1, "Withdrawn": 2}
 DECISION = {"Approved": 1, "Rejected": 2, "Revoked": 3, "Closed": 4}
+MODEL_DECISION = {"Approved": 1, "Rejected": 2}
 JOB_EVENT = {"Started": 1, "Completed": 2, "Failed": 3, "Cancelled": 4}
 _STATUS_NAMES = {number: name for name, number in DATASET_STATUS.items()}
 ZERO = "0" * 64
@@ -80,6 +87,7 @@ class ChainGateway(Protocol):
     def receipt(self, transaction_hash: str) -> Receipt | None: ...
     def next_nonce(self) -> int: ...
     def is_approved(self, request_id: str) -> bool: ...
+    def is_model_approved(self, request_id: str, model_ref: str) -> bool: ...
     def fingerprint_exists(self, fingerprint: str) -> bool: ...
     def get_dataset(self, dataset_id: str) -> OnChainDataset | None: ...
     def event_transactions(self) -> set[str]: ...
@@ -105,6 +113,9 @@ def contract_arguments(event: ChainEvent, a: dict[str, Any]) -> list[Any]:
         case ChainEvent.RECORD_JOB_EVENT:
             hashes = [_b32(a[k]) for k in ("jobId", "requestId")]
             return [*hashes, JOB_EVENT[a["eventType"]], _b32(a.get("resultHash") or ZERO)]
+        case ChainEvent.RECORD_MODEL_DECISION:
+            hashes = [_b32(a[k]) for k in ("requestId", "modelRef")]
+            return [*hashes, MODEL_DECISION[a["decision"]]]
 
 
 def _is_error(entry: dict[str, Any]) -> bool:
@@ -118,7 +129,9 @@ def _selector(entry: dict[str, Any]) -> str:
 
 
 class Web3Chain:
-    def __init__(self, rpc_url: str, chain_id: int, address: str, private_key: str) -> None:
+    def __init__(
+        self, rpc_url: str, chain_id: int, address: str, private_key: str, model_address: str = ""
+    ) -> None:
         provider = HTTPProvider(
             rpc_url, request_kwargs={"timeout": 5}, exception_retry_configuration=None
         )
@@ -126,8 +139,23 @@ class Web3Chain:
         self._chain_id = chain_id
         self._account = Account.from_key(private_key)
         self._address = Web3.to_checksum_address(address)
-        self._contract = self._web3.eth.contract(address=self._address, abi=ABI)
-        self._error_names = {_selector(entry): entry["name"] for entry in ABI if _is_error(entry)}
+        self._contract = self._web3.eth.contract(address=self._address, abi=REGISTRY_ABI)
+        self._models = (
+            self._web3.eth.contract(address=Web3.to_checksum_address(model_address), abi=MODELS_ABI)
+            if model_address
+            else None
+        )
+        self._error_names = {
+            _selector(entry): entry["name"]
+            for entry in [*REGISTRY_ABI, *MODELS_ABI]
+            if _is_error(entry)
+        }
+
+    @property
+    def _model_contract(self) -> Contract:
+        if self._models is None:
+            raise ChainUnavailable("The contract for researchers' models is not deployed")
+        return self._models
 
     @contextmanager
     def _translate(self) -> Iterator[None]:
@@ -158,7 +186,9 @@ class Web3Chain:
 
     def sign(self, event: ChainEvent, arguments: dict[str, Any]) -> SignedTransaction:
         with self._translate():
-            call = self._contract.functions[event.value](*contract_arguments(event, arguments))
+            is_model = event is ChainEvent.RECORD_MODEL_DECISION
+            contract = self._model_contract if is_model else self._contract
+            call = contract.functions[event.value](*contract_arguments(event, arguments))
             sender = {"from": self._account.address}
             # Estimating runs the call first, so a revert is found before anything is sent.
             gas = call.estimate_gas(sender)
@@ -185,6 +215,11 @@ class Web3Chain:
         with self._translate():
             return self._contract.functions.isApproved(_b32(request_id)).call()
 
+    def is_model_approved(self, request_id: str, model_ref: str) -> bool:
+        with self._translate():
+            values = (_b32(request_id), _b32(model_ref))
+            return self._model_contract.functions.isModelApproved(*values).call()
+
     def fingerprint_exists(self, fingerprint: str) -> bool:
         with self._translate():
             return self._contract.functions.fingerprintExists(_b32(fingerprint)).call()
@@ -203,9 +238,10 @@ class Web3Chain:
         )
 
     def event_transactions(self) -> set[str]:
-        """Hashes of every transaction that produced an event of the contract."""
+        """Hashes of every transaction that produced an event of one of the contracts."""
+        addresses = [self._address, *([self._models.address] if self._models else [])]
         with self._translate():
-            logs = self._web3.eth.get_logs({"address": self._address, "fromBlock": 0})
+            logs = self._web3.eth.get_logs({"address": addresses, "fromBlock": 0})
             return {log["transactionHash"].to_0x_hex() for log in logs}
 
 

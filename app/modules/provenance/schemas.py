@@ -19,6 +19,8 @@ class TimelineEntry(Schema):
     researcher_pseudonym: str | None = None
     job_id: uuid.UUID | None = None
     result_hash: str | None = None
+    # Fingerprint of a researcher's own model
+    model_reference: str | None = None
 
 
 class Timeline(Schema):
