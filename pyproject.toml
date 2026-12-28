@@ -17,6 +17,7 @@ dependencies = [
     "cryptography",
     "python-multipart",
     "web3>=8,<9",
+    "numpy>=2,<3",
 ]
 
 [dependency-groups]
