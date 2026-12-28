@@ -4,6 +4,7 @@ from app.core.schemas import Schema, UtcTime
 from app.core.states import JobState, TrainingMode
 from app.modules.jobs.schemas import MetricView
 from app.modules.licenses.schemas import LicenseView
+from app.modules.own_models.schemas import ModelReference
 
 
 class DatasetLicenseView(Schema):
@@ -32,3 +33,4 @@ class ResultView(Schema):
     result_hash: str
     metrics: list[MetricView]
     licenses: list[DatasetLicenseView]
+    own_model: ModelReference | None

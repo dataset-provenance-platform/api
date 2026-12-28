@@ -16,10 +16,11 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base, PrimaryKey, Timestamp, choice
 from app.core.states import JobState, TrainingMode
+from app.modules.jobs.templates import OWN_DESIGN
 
 
 class TrainingTemplate(Base):
-    """A model that is already installed on the nodes. Researchers cannot add one."""
+    """Training code that is already installed on the nodes. Researchers cannot add any."""
 
     __tablename__ = "training_template"
 
@@ -32,6 +33,11 @@ class TrainingTemplate(Base):
     bounds: Mapped[dict[str, dict[str, float]]] = mapped_column(JSONB)
     active: Mapped[bool] = mapped_column(default=True)
 
+    @property
+    def needs_model(self) -> bool:
+        """True for the template that builds its network from a researcher's design."""
+        return self.id == OWN_DESIGN
+
 
 class TrainingJob(Base):
     __tablename__ = "training_job"
@@ -41,6 +47,8 @@ class TrainingJob(Base):
     mode: Mapped[TrainingMode] = mapped_column(choice(TrainingMode, "mode"))
     template_id: Mapped[str] = mapped_column(ForeignKey("training_template.id"))
     template_version: Mapped[str] = mapped_column(String(20))
+    # The researcher's own model, for the template that trains a design
+    own_model_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("own_model.id"), index=True)
     hyperparameters: Mapped[dict[str, float]] = mapped_column(JSONB)
     state: Mapped[JobState] = mapped_column(choice(JobState, "state"), default=JobState.QUEUED)
     progress: Mapped[int] = mapped_column(Integer, default=0)

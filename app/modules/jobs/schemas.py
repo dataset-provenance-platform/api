@@ -4,12 +4,16 @@ from pydantic import Field
 
 from app.core.schemas import Body, ChainView, Schema, UtcTime
 from app.core.states import JobState, TrainingMode
+from app.modules.own_models.schemas import ModelReference
 
 
 class JobCreation(Body):
     mode: TrainingMode
     request_ids: list[uuid.UUID] = Field(min_length=1, max_length=5)
     template_id: str = Field(max_length=60)
+    model_id: uuid.UUID | None = Field(
+        default=None, description="An own model that every owner allowed, for its template only"
+    )
     hyperparameters: dict[str, float]
 
 
@@ -20,6 +24,7 @@ class TemplateView(Schema):
     description: str
     modes: list[str]
     bounds: dict[str, dict[str, float]]
+    needs_model: bool
 
 
 class MetricView(Schema):
@@ -58,6 +63,7 @@ class JobSummary(Schema):
     started_at: UtcTime | None
     ended_at: UtcTime | None
     failure_reason: str | None
+    own_model: ModelReference | None
 
 
 class JobView(JobSummary):
@@ -84,3 +90,4 @@ class DatasetJobView(Schema):
     state: JobState
     started_at: UtcTime | None
     ended_at: UtcTime | None
+    own_model: ModelReference | None

@@ -92,6 +92,12 @@ class JobRepository:
             .with_for_update()
         ).all()
 
+    def open_for_model(self, model_id: uuid.UUID) -> bool:
+        query = select(TrainingJob.id).where(
+            TrainingJob.own_model_id == model_id, TrainingJob.state.in_(OPEN_JOB_STATES)
+        )
+        return self._session.scalar(query.limit(1)) is not None
+
     def running_on(self, request_id: uuid.UUID) -> bool:
         query = (
             select(TrainingJob.id)

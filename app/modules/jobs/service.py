@@ -29,6 +29,7 @@ from app.modules.jobs.schemas import (
 )
 from app.modules.jobs.templates import PARAMETERS
 from app.modules.notifications.events import Event
+from app.modules.own_models.models import OwnModel
 from app.modules.requests.models import AccessRequest
 
 FL_MINIMUM, FL_MAXIMUM = 3, 5
@@ -79,8 +80,9 @@ class JobService:
         template = self._jobs.template(form.template_id)
         if template is None or not template.active or form.mode not in template.modes:
             raise field_error("templateId", "Choose one of the installed training templates.")
+        model = self._checked_model(form, template, requests, versions)
         parameters = self._checked_parameters(form, template)
-        self._require_on_chain_approval(requests, versions)
+        self._require_on_chain_approval(requests, versions, model)
 
         job = TrainingJob(
             id=uuid.uuid4(),
@@ -88,6 +90,7 @@ class JobService:
             mode=form.mode,
             template_id=template.id,
             template_version=template.version,
+            own_model_id=model.id if model else None,
             hyperparameters=parameters,
             state=JobState.QUEUED,
             progress=0,
@@ -155,6 +158,32 @@ class JobService:
                 code="different_labels",
             )
 
+    def _checked_model(
+        self,
+        form: JobCreation,
+        template: TrainingTemplate,
+        requests: list[AccessRequest],
+        versions: list[DatasetVersion],
+    ) -> OwnModel | None:
+        """The own model of a job. Every owner must have allowed exactly this one (OM-12)."""
+        services = self._context.services
+        if not template.needs_model:
+            if form.model_id:
+                raise field_error("modelId", "This template does not use an own model.")
+            return None
+        if form.model_id is None:
+            raise field_error("modelId", "Choose one of your own models.")
+        model = services.own_models.get_own(form.model_id, lock=True)
+        for request, version in zip(requests, versions, strict=True):
+            problem = services.model_requests.problem_with(request, model)
+            if problem:
+                raise Conflict(
+                    f"“{model.name}” cannot be trained on “{version.title}”: {problem}.",
+                    code="model_not_usable",
+                    details=[{"field": "modelId", "message": f"“{version.title}”: {problem}."}],
+                )
+        return model
+
     @staticmethod
     def _checked_parameters(form: JobCreation, template: TrainingTemplate) -> dict[str, float]:
         """Exactly the parameters of the mode, each within the template's bounds (FR-079b)."""
@@ -190,11 +219,17 @@ class JobService:
         return checked
 
     def _require_on_chain_approval(
-        self, requests: list[AccessRequest], versions: list[DatasetVersion]
+        self,
+        requests: list[AccessRequest],
+        versions: list[DatasetVersion],
+        model: OwnModel | None,
     ) -> None:
+        chain = self._context.container.chain
         for request, version in zip(requests, versions, strict=True):
+            key = chain_id(request.id)
             try:
-                approved = self._context.container.chain.is_approved(chain_id(request.id))
+                approved = chain.is_approved(key)
+                allowed = model is None or chain.is_model_approved(key, model.fingerprint)
             except ChainUnavailable as error:
                 raise UpstreamUnavailable(
                     "The blockchain cannot be reached, so your approval cannot be checked. "
@@ -205,6 +240,12 @@ class JobService:
                 raise Forbidden(
                     f"The blockchain does not confirm your approval for “{version.title}”.",
                     code="not_approved_on_chain",
+                )
+            if not allowed:
+                raise Forbidden(
+                    f"The blockchain does not confirm that your model may be trained on "
+                    f"“{version.title}”.",
+                    code="model_not_approved_on_chain",
                 )
 
     # Cancelling
@@ -289,6 +330,7 @@ class JobService:
                 state=job.state,
                 started_at=job.started_at,
                 ended_at=job.ended_at,
+                own_model=services.own_models.reference(job.own_model_id),
             )
             for job, request in rows
         ]
@@ -349,6 +391,9 @@ class JobService:
     def has_running(self, request_id: uuid.UUID) -> bool:
         return self._jobs.running_on(request_id)
 
+    def has_open_for_model(self, model_id: uuid.UUID) -> bool:
+        return self._jobs.open_for_model(model_id)
+
     def _own(self, job_id: uuid.UUID, *, lock: bool = False) -> TrainingJob:
         job = self._jobs.get(job_id, lock=lock)
         if job is None:
@@ -369,4 +414,5 @@ class JobService:
             "started_at": job.started_at,
             "ended_at": job.ended_at,
             "failure_reason": job.failure_reason,
+            "own_model": self._context.services.own_models.reference(job.own_model_id),
         }

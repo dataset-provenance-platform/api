@@ -7,12 +7,14 @@ from app.core.csv_export import to_csv
 from app.core.errors import Conflict, NotFound
 from app.core.pagination import paginate
 from app.core.schemas import Page
+from app.core.sealing import seal
 from app.core.states import JobState, TrainingMode
 from app.integrations.training import TrainingServiceRefused, TrainingServiceUnavailable
 from app.modules.audit.actions import Action
 from app.modules.evaluation.models import BaselineEvaluation
 from app.modules.evaluation.schemas import CandidateJob, EvaluationView, ModelScore
 from app.modules.jobs.models import TrainingJob
+from app.modules.own_models.models import OwnModel
 from app.modules.provenance.service import label
 
 COMPARISON_HEADER = (
@@ -41,7 +43,10 @@ class EvaluationService:
     def candidates(self) -> list[CandidateJob]:
         jobs = self._session.scalars(
             select(TrainingJob)
+            .outerjoin(OwnModel, OwnModel.id == TrainingJob.own_model_id)
             .where(TrainingJob.mode == TrainingMode.FL, TrainingJob.state == JobState.COMPLETED)
+            # The baseline trains the same model, which its researcher may have deleted.
+            .where(OwnModel.deleted_at.is_(None))
             .order_by(TrainingJob.ended_at.desc())
             .limit(50)
         )
@@ -60,6 +65,9 @@ class EvaluationService:
         job = self._context.services.jobs.get(job_id)
         if job.mode is not TrainingMode.FL or job.state is not JobState.COMPLETED:
             raise Conflict("Choose a Completed Federated Learning job.", code="job_not_comparable")
+        model = self._context.services.own_models.reference(job.own_model_id)
+        if model and model.is_deleted:
+            raise Conflict("The researcher deleted the model of this job.", code="model_deleted")
         active = select(BaselineEvaluation).where(
             BaselineEvaluation.job_id == job_id,
             BaselineEvaluation.state.in_(("Queued", "Running")),
@@ -192,6 +200,15 @@ class EvaluationService:
 
     # Worker operations
 
+    def is_waiting_for_model(self, model_id: uuid.UUID) -> bool:
+        query = (
+            select(BaselineEvaluation.id)
+            .join(TrainingJob, TrainingJob.id == BaselineEvaluation.job_id)
+            .where(TrainingJob.own_model_id == model_id)
+            .where(BaselineEvaluation.state.in_(("Queued", "Running")))
+        )
+        return self._session.scalar(query.limit(1)) is not None
+
     def waiting(self) -> list[uuid.UUID]:
         query = (
             select(BaselineEvaluation.id)
@@ -221,16 +238,20 @@ class EvaluationService:
         job = services.jobs.get(evaluation.job_id)
         first = services.requests.get(services.jobs.participants(job)[0].request_id)
         labels = services.datasets.version(first.dataset_version_id).label_names
-        self._context.container.evaluator.start(
-            {
-                "evaluationId": str(evaluation.id),
-                "templateId": job.template_id,
-                "hyperparameters": job.hyperparameters,
-                "labelNames": sorted(labels),
-                "trainingExamples": (job.result or {})["trainingExamples"],
-            },
-            services.results.model_path(job).read_bytes(),
-        )
+        evaluator, name = self._context.container.evaluator, str(evaluation.id)
+        order = {
+            "evaluationId": name,
+            "templateId": job.template_id,
+            "hyperparameters": job.hyperparameters,
+            "labelNames": sorted(labels),
+            "trainingExamples": (job.result or {})["trainingExamples"],
+        }
+        trained = services.results.read_model(job)
+        if job.own_model_id:
+            key = evaluator.health()["modelKey"]
+            order["model"] = services.own_models.order(job.own_model_id, key, name)
+            trained = seal(key, trained, name)
+        evaluator.start(order, trained)
         evaluation.state = "Running"
 
     def _collect(self, evaluation: BaselineEvaluation) -> None:
