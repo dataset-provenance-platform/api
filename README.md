@@ -12,6 +12,7 @@ It is the core of the system and the broker between data owners and researchers.
 - **Brokered, anonymous workflow** — relay access requests and owner decisions between the two sides so neither learns the other's identity.
 - **Provenance recording** — write dataset identifiers, fingerprints, license references, and approval events to the smart contracts.
 - **Training coordination** — trigger and track the Compute-to-Data / Federated Learning jobs after approval.
+- **Researchers' own models** — check a design, store it encrypted, ask the owner for permission, and send it to a node so that only that node can read it.
 
 ## Tech stack
 
@@ -30,9 +31,10 @@ python3 deploy/setup.py --with-datasets
 ```
 
 The script creates random development keys, prepares the Amharic data, encrypts one part on each of
-three data-owner nodes, deploys the smart contract and starts everything. The site is then at
+three data-owner nodes, deploys the smart contracts and starts everything. The site is then at
 <http://127.0.0.1:3000>, and `deploy/demo-accounts.txt` lists the demo accounts. Running the script
-again keeps all keys and data.
+again keeps all keys and data. Keep a copy of `MODEL_ENCRYPTION_KEY` from `deploy/.env`: without it,
+nobody can read the researchers' own models any more.
 
 | Task | Command, in `deploy/` |
 |---|---|
@@ -85,6 +87,9 @@ One application with modules, not microservices. Each request goes
 | `app/worker` | Background work: chain records, job dispatch and monitoring, expiry, health checks |
 | `migrations` | Database migrations |
 | `deploy` | Docker Compose file and setup script |
+
+`app/core/sealing.py` and `design.py`, `package.py` and `pytorch_code.py` in `app/modules/own_models`
+also exist in `federated-learning`, because the nodes check a model again. A test compares the copies.
 
 Rules that keep it maintainable: permissions are declared on every route and denied by default;
 modules use each other only through services; the time comes only from `core/clock.py`; a chain
