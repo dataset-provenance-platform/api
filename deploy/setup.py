@@ -73,15 +73,20 @@ def main() -> None:
 
 
 def load_settings() -> dict[str, str]:
-    """The settings in deploy/.env, created with random development keys the first time."""
+    """The settings in deploy/.env, created with random development keys the first time.
+
+    A newer version may need more settings. They are added, and the others stay as they are.
+    """
     if not ENV_FILE.exists():
         ENV_FILE.touch(mode=0o600)
-        lines = [f"{name}={value}" for name, value in new_settings().items()]
         ENV_FILE.write_text("# Development keys of this computer. Never commit or share.\n")
-        with ENV_FILE.open("a") as file:
-            file.write("\n".join(lines) + "\n")
     stored = (line.partition("=") for line in ENV_FILE.read_text().splitlines() if "=" in line)
     settings = {name: value for name, _, value in stored}
+    missing = {name: value for name, value in new_settings().items() if name not in settings}
+    if missing:
+        with ENV_FILE.open("a") as file:
+            file.writelines(f"{name}={value}\n" for name, value in missing.items())
+        settings |= missing
     # The same rule as in Docker Compose: the environment has priority.
     return settings | {name: os.environ[name] for name in settings if name in os.environ}
 
@@ -93,6 +98,8 @@ def new_settings() -> dict[str, str]:
         "POSTGRES_PASSWORD": secrets.token_urlsafe(24),
         "PLATFORM_PRIVATE_KEY": "0x" + secrets.token_hex(32),
         "NODE_KEY_ENCRYPTION_KEY": base64.urlsafe_b64encode(secrets.token_bytes(32)).decode(),
+        # Losing it makes the researchers' own models unreadable.
+        "MODEL_ENCRYPTION_KEY": base64.b64encode(secrets.token_bytes(32)).decode(),
         "AGGREGATION_KEY": secrets.token_urlsafe(32),
         "EVALUATOR_KEY": secrets.token_urlsafe(32),
         "ADMIN_NAME": "Platform Administrator",
