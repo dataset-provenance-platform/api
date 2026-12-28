@@ -46,7 +46,15 @@ def test_every_operation_refuses_other_roles_and_visitors(world: World) -> None:
     for (method, path), roles in routes(world).items():
         if roles is None:
             continue
-        for name in ("dataset_id", "account_id", "job_id", "request_id", "node_id", "record_id"):
+        for name in (
+            "dataset_id",
+            "account_id",
+            "job_id",
+            "request_id",
+            "node_id",
+            "record_id",
+            "model_id",
+        ):
             path = path.replace(f"{{{name}}}", some_id)
         path = path.replace("{template_version_id}", some_id).replace("{evaluation_id}", some_id)
         path = path.replace("{notification_id}", some_id).replace("{code}", "x")
@@ -163,9 +171,13 @@ def test_the_api_is_documented(world: World) -> None:
         assert {"401", "403", "409", "422"} <= operation["responses"].keys()
 
 
-@req("FR-029", "INV-02", "INV-08")
-def test_no_operation_takes_a_file(world: World) -> None:
-    """Dataset files cannot reach the platform: every body is JSON or the sign-in form."""
+@req("FR-029", "INV-02", "INV-08", "OM-05")
+def test_no_operation_takes_a_dataset_file(world: World) -> None:
+    """Dataset files cannot reach the platform: every body is JSON or the sign-in form.
+
+    Only one field has room for a file: the starting weights of an own model. A file with
+    anything except the arrays of the design is refused (see test_own_models.py).
+    """
     document = ok(world.visitor().get("/api/openapi.json"))
     bodies = [
         kind
@@ -174,6 +186,16 @@ def test_no_operation_takes_a_file(world: World) -> None:
         for kind in operation.get("requestBody", {}).get("content", {})
     ]
     assert set(bodies) == {"application/json", "application/x-www-form-urlencoded"}
+    long_fields = [
+        (name, field)
+        for name, schema in document["components"]["schemas"].items()
+        for field, rules in schema.get("properties", {}).items()
+        for rule in (rules, *rules.get("anyOf", []))
+        if rule.get("maxLength", 0) > 10_000
+    ]
+    assert long_fields == [("ModelCreation", "startingWeights")]
+    too_large = {"Content-Length": "40000000"}
+    refused(world.visitor().post("/api/auth/sign-in", headers=too_large), 413, "too_large")
     assert world.visitor().get("/api/docs").status_code == 200
 
 

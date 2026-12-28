@@ -1,9 +1,10 @@
-"""The backend against the real contract on a local chain (SI-3, FR-068 to FR-073)."""
+"""The backend against the real contracts on a local chain (SI-3, FR-068 to FR-073)."""
 
 import os
 import socket
 import subprocess
 import time
+import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,9 +12,11 @@ from pathlib import Path
 import pytest
 
 from app.core.context import Container
-from app.integrations.chain import ChainUnavailable, Web3Chain
+from app.core.hashing import chain_id
+from app.core.states import ChainEvent
+from app.integrations.chain import ChainUnavailable, ContractReverted, Web3Chain
 from app.worker import loops
-from tests.world import World, ok, refused
+from tests.world import REASON, World, ok, refused
 
 CONTRACTS = Path(__file__).parents[2] / "contracts"
 HARDHAT = CONTRACTS / "node_modules/.bin/hardhat"
@@ -40,6 +43,7 @@ class LocalChain:
             "PLATFORM_PRIVATE_KEY": PRIVATE_KEY,
             "CHAIN_DATA_DIR": str(self.folder),
             "CONTRACT_ADDRESS_FILE": str(self.folder / "address"),
+            "MODEL_CONTRACT_ADDRESS_FILE": str(self.folder / "model-address"),
             "CHAIN_PORT": str(self.port),
             "CHAIN_RPC_URL": self.url,
         }
@@ -63,11 +67,11 @@ class LocalChain:
         self.process.terminate()
         self.process.wait(20)
 
-    def deploy(self) -> str:
+    def deploy(self) -> tuple[str, str]:
         subprocess.run(
             self._command("deploy"), cwd=CONTRACTS, env=self._environment(), check=True, timeout=60
         )
-        return (self.folder / "address").read_text()
+        return (self.folder / "address").read_text(), (self.folder / "model-address").read_text()
 
 
 @pytest.fixture
@@ -78,7 +82,8 @@ def chain(tmp_path: Path, container: Container) -> Iterator[LocalChain]:
     local = LocalChain(tmp_path / "chain", port)
     local.start()
     try:
-        container.chain = Web3Chain(local.url, 31337, local.deploy(), PRIVATE_KEY)
+        address, model_address = local.deploy()
+        container.chain = Web3Chain(local.url, 31337, address, PRIVATE_KEY, model_address)
         yield local
     finally:
         local.stop()
@@ -149,3 +154,36 @@ def test_the_contract_refuses_a_fingerprint_it_already_holds(
     world.work()
     refused(owner.user.get(f"/datasets/{saved['id']}"), 404)
     assert "An identical dataset is already registered." in owner.user.notifications()[0]
+
+
+@pytest.mark.req("OM-11", "OM-12", "SI-3")
+def test_decisions_about_own_models_on_the_real_contract(chain: LocalChain, world: World) -> None:
+    owner, researcher = world.owner(), world.researcher()
+    model = world.own_model(researcher)
+    request_id = world.approved(owner, researcher, model=model)
+    on_chain = world.container.chain
+    key = chain_id(uuid.UUID(request_id))
+    assert on_chain.is_model_approved(key, model["fingerprint"])
+    assert not on_chain.is_model_approved(key, "ab" * 32)
+    assert ok(world.admin.post("/admin/blockchain-check"))["consistent"] is True
+    ok(researcher.post("/jobs", world.own_body(request_id, model)), 201)
+
+    # The end of the access also ends the permission for the model.
+    world.nodes.by_url.clear()
+    ok(owner.user.post(f"/requests/incoming/{request_id}/revoke", {"reason": REASON}))
+    world.work()
+    assert not on_chain.is_model_approved(key, model["fingerprint"])
+    refused(researcher.post("/jobs", world.own_body(request_id, model)), 409, "request_not_usable")
+
+    # An approval of a model without an approved access is refused by the contract itself.
+    arguments = {"requestId": key, "modelRef": "cd" * 32, "decision": "Approved"}
+    with pytest.raises(ContractReverted, match="AccessNotApproved"):
+        on_chain.sign(ChainEvent.RECORD_MODEL_DECISION, arguments)
+
+
+def test_a_missing_model_contract_does_not_stop_the_rest(chain: LocalChain, world: World) -> None:
+    address = world.container.chain.status().contract_address
+    old = Web3Chain(chain.url, 31337, address, PRIVATE_KEY)
+    assert old.status().contract_address == address and not old.is_approved("ab" * 32)
+    with pytest.raises(ChainUnavailable):
+        old.is_model_approved("ab" * 32, "cd" * 32)
