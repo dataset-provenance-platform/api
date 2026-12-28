@@ -38,6 +38,8 @@ class NodeHealth(_NodeMessage):
     agent_version: str
     node_id: str = Field(min_length=8, max_length=64)
     free_disk_bytes: int
+    # Encrypts researchers' models for this node. It changes when the node restarts.
+    model_key: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
 class EpochMetrics(_NodeMessage):

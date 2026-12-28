@@ -4,6 +4,7 @@ from typing import Any
 
 from app.core.context import Context
 from app.core.hashing import chain_id
+from app.core.sealing import CannotOpen
 from app.core.security import JobGrant
 from app.core.states import JobState, RequestState, TrainingMode, move
 from app.integrations.chain import ChainUnavailable
@@ -13,7 +14,9 @@ from app.modules.audit.actions import Action
 from app.modules.jobs.models import TrainingJob, TrainingJobRequest, TrainingMetric
 from app.modules.jobs.repository import JobRepository
 from app.modules.jobs.service import FL_MINIMUM
+from app.modules.nodes.models import OwnerNode
 from app.modules.notifications.events import Event
+from app.modules.own_models.package import BadPackage
 from app.modules.requests.models import AccessRequest
 
 
@@ -68,7 +71,8 @@ class JobRunner:
 
     def _authorize(self, job: TrainingJob, participants: list[TrainingJobRequest]) -> None:
         """Repeat the approval checks immediately before the job starts (FR-080)."""
-        services = self._context.services
+        services, chain = self._context.services, self._container.chain
+        model = services.own_models.get(job.own_model_id) if job.own_model_id else None
         for item in participants:
             request = services.requests.get(item.request_id)
             title = services.datasets.version(request.dataset_version_id).title
@@ -78,12 +82,16 @@ class JobRunner:
                 self._refuse(job, f"“{title}” is no longer available")
             if services.nodes.get(item.node_id).is_deactivated:
                 self._refuse(job, f"the node that holds “{title}” is deactivated")
+            key = chain_id(request.id)
             try:
-                approved = self._container.chain.is_approved(chain_id(request.id))
+                approved = chain.is_approved(key)
+                allowed = model is None or chain.is_model_approved(key, model.fingerprint)
             except ChainUnavailable as error:
                 raise NotReady("the blockchain does not respond") from error
             if not approved:
                 self._refuse(job, f"the blockchain does not confirm the approval for “{title}”")
+            if not allowed:
+                self._refuse(job, f"the blockchain does not confirm your model for “{title}”")
 
     def _refuse(self, job: TrainingJob, reason: str) -> None:
         self._context.services.audit.record(
@@ -108,10 +116,9 @@ class JobRunner:
         self, job: TrainingJob, participant: TrainingJobRequest
     ) -> list[TrainingJobRequest]:
         node = self._context.services.nodes.get(participant.node_id)
+        address = self._context.services.nodes.address(node)
         try:
-            self._container.nodes.start_c2d(
-                self._context.services.nodes.address(node), self._order(job, participant)
-            )
+            self._container.nodes.start_c2d(address, self._order(job, participant))
         except NodeRefused as error:
             participant.participant_status = f"Refused: {error}"[:300]
             raise CannotRun(f"the node refused the job ({error})") from error
@@ -127,29 +134,30 @@ class JobRunner:
         labels = services.datasets.version(
             services.requests.get(participants[0].request_id).dataset_version_id
         ).label_names
+        aggregation = self._container.aggregation
+        order = {
+            "jobId": str(job.id),
+            "rounds": job.hyperparameters["rounds"],
+            "clients": len(participants),
+            "roundTimeoutSeconds": self._context.settings.fl_round_timeout_seconds,
+            "templateId": job.template_id,
+            "hyperparameters": job.hyperparameters,
+            "labelNames": sorted(labels),
+        }
         try:
-            self._container.aggregation.start(
-                {
-                    "jobId": str(job.id),
-                    "rounds": job.hyperparameters["rounds"],
-                    "clients": len(participants),
-                    "roundTimeoutSeconds": self._context.settings.fl_round_timeout_seconds,
-                    "templateId": job.template_id,
-                    "hyperparameters": job.hyperparameters,
-                    "labelNames": sorted(labels),
-                }
-            )
+            if job.own_model_id:
+                key = aggregation.health()["modelKey"]
+                order["model"] = services.own_models.order(job.own_model_id, key, str(job.id))
+            aggregation.start(order)
         except (TrainingServiceUnavailable, TrainingServiceRefused) as error:
             raise NotReady("the aggregation server is not available") from error
 
         accepted = []
         for item in participants:
-            node = services.nodes.get(item.node_id)
-            order = self._order(job, item) | {
-                "aggregationServer": self._context.settings.aggregation_flower_address
-            }
+            address = services.nodes.address(services.nodes.get(item.node_id))
+            server = {"aggregationServer": self._context.settings.aggregation_flower_address}
             try:
-                self._container.nodes.start_fl_client(services.nodes.address(node), order)
+                self._container.nodes.start_fl_client(address, self._order(job, item) | server)
             except (NodeRefused, NodeUnreachable, NodeJobMissing) as error:
                 item.participant_status = f"Excluded: {error}"[:300]
                 item.stop_pending = isinstance(error, NodeUnreachable)
@@ -180,6 +188,7 @@ class JobRunner:
         version = self._context.services.datasets.version(request.dataset_version_id)
         node = self._context.services.nodes.get(participant.node_id)
         assert node.agent_id is not None  # known since the health check before every start
+        model = self._sealed_model(job, node)
         grant = JobGrant(
             job_id=job.id,
             request_id=request.id,
@@ -187,6 +196,8 @@ class JobRunner:
             dataset_handle=version.dataset_handle,
             template_id=job.template_id,
             hyperparameters=job.hyperparameters,
+            model_ref=model["reference"] if model else None,
+            result_key=model["resultKey"] if model else None,
         )
         return {
             "jobId": str(job.id),
@@ -195,7 +206,18 @@ class JobRunner:
             "templateId": job.template_id,
             "hyperparameters": job.hyperparameters,
             "jobToken": self._container.job_tokens.sign(grant, self._context.now),
-        }
+        } | ({"model": model} if model else {})
+
+    def _sealed_model(self, job: TrainingJob, node: OwnerNode) -> dict[str, Any] | None:
+        """The researcher's own model, encrypted so that only this node can read it (OM-14)."""
+        if job.own_model_id is None:
+            return None
+        services = self._context.services
+        # Read again for every job, because a node has a new key after each start.
+        key = self._container.nodes.health(services.nodes.address(node)).model_key
+        if key is None:
+            raise NodeRefused("this node is too old to train own models")
+        return services.own_models.order(job.own_model_id, key, str(job.id))
 
     def _postpone(self, job: TrainingJob, reason: str) -> None:
         """Try again every 60 seconds for 10 minutes, then give up (Table 3.30)."""
@@ -347,7 +369,13 @@ class JobRunner:
 
     def _complete(self, job: TrainingJob, model: bytes, result: dict[str, Any]) -> None:
         services = self._context.services
-        job.model_file, job.result_hash = services.results.store_model(job.id, model)
+        if job.own_model_id:
+            try:
+                model = services.own_models.open_result(job.own_model_id, model, job.id)
+            except (CannotOpen, BadPackage):
+                self._fail(job, "the trained model that came back cannot be read")
+                return
+        job.model_file, job.result_hash = services.results.store_model(job, model)
         job.result, job.progress = result, job.progress_total
         services.jobs.finish(job, JobState.COMPLETED)
 

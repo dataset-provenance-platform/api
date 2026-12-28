@@ -69,10 +69,13 @@ class RequestService:
                 self._session.add(request)
         except IntegrityError as error:
             raise already_open from error
+        if form.model_id:
+            services.model_requests.attach(request, form.model_id)
+        with_model = ", to train a model of their own" if form.model_id else ""
         services.notifications.notify(
             dataset.owner_id,
             Event.REQUEST_RECEIVED,
-            f"{caller.pseudonym} asks for access to “{version.title}”.",
+            f"{caller.pseudonym} asks for access to “{version.title}”{with_model}.",
             related_type="request",
             related_id=request.id,
         )
@@ -86,6 +89,7 @@ class RequestService:
 
     def _withdraw(self, request: AccessRequest) -> None:
         move(request, RequestState.WITHDRAWN)
+        self._context.services.model_requests.close_open(request.id)
         dataset = self._context.services.datasets.get(request.dataset_id)
         pseudonym = self._context.services.accounts.pseudonym(request.researcher_id)
         self._context.services.notifications.notify(
@@ -106,12 +110,17 @@ class RequestService:
 
     # Owner operations
 
-    def incoming(self, page: int, state: RequestState | None) -> Page[OwnerRequestView]:
+    def incoming(
+        self, page: int, state: RequestState | None, open_model_question: bool = False
+    ) -> Page[OwnerRequestView]:
         query = (
             self._listing(state)
             .join(Dataset, Dataset.id == AccessRequest.dataset_id)
             .where(Dataset.owner_id == self._context.caller.account_id)
         )
+        if open_model_question:
+            undecided = self._context.services.model_requests.undecided()
+            query = query.where(AccessRequest.id.in_(undecided))
         rows, total = paginate(self._session, query, page)
         items = [self.owner_view(request) for (request,) in rows]
         return Page(items=items, page=page, total=total)
@@ -120,8 +129,15 @@ class RequestService:
         """Approve or reject a Pending request and queue the on-chain record (FR-061 to 063)."""
         request = self.get_for_owner(request_id, lock=True)
         self._require_pending(request)
-        now = self._context.now
+        now, models = self._context.now, self._context.services.model_requests
+        model = models.waiting(request.id)
         if decision.decision is DecisionKind.APPROVE:
+            if model and decision.allow_model is None:
+                raise field_error(
+                    "allowModel", "Decide whether the researcher may train their own model."
+                )
+            if model and not decision.allow_model and not decision.model_reason:
+                raise field_error("modelReason", "Give a reason of 20 to 500 characters.")
             days = decision.approved_days or request.requested_days
             if days > request.requested_days:
                 raise field_error(
@@ -141,6 +157,11 @@ class RequestService:
         request.decided_at = now
         self._context.services.provenance.record_decision(request)
         self._tell_researcher(request, Event.REQUEST_DECIDED, outcome)
+        if request.state is RequestState.REJECTED:
+            models.close_open(request.id)
+        elif model:
+            allowed = bool(decision.allow_model)
+            models.decide(request, model.own_model_id, allowed, decision.model_reason)
         return request
 
     def revoke(self, request_id: uuid.UUID, reason: str) -> AccessRequest:
@@ -155,6 +176,7 @@ class RequestService:
                 code="job_running",
             )
         move(request, RequestState.REVOKED)
+        self._context.services.model_requests.close_open(request.id)
         request.decision_reason = reason
         self._context.services.provenance.record_decision(request)
         self._tell_researcher(
@@ -187,6 +209,7 @@ class RequestService:
     def _close(self, request: AccessRequest) -> None:
         was_approved = request.state is RequestState.APPROVED
         move(request, RequestState.CLOSED)
+        self._context.services.model_requests.close_open(request.id)
         if was_approved:
             self._context.services.provenance.record_decision(request)
 
@@ -209,6 +232,7 @@ class RequestService:
         else:
             return
         move(request, RequestState.EXPIRED)
+        self._context.services.model_requests.close_open(request.id)
         self._context.services.notifications.notify(
             request.researcher_id,
             Event.REQUEST_ENDED,
@@ -241,6 +265,15 @@ class RequestService:
         if dataset.owner_id != self._context.caller.account_id:
             raise Forbidden("Only the owner of the dataset can decide on this request.")
         return request
+
+    def require_decided(self, request: AccessRequest) -> None:
+        """A model that came with the request is decided or withdrawn together with it."""
+        self._expire_if_due(request)
+        if request.state is RequestState.PENDING:
+            raise Conflict(
+                "This request is still Pending. Decide on or withdraw the whole request.",
+                code="request_pending",
+            )
 
     def open_request(self, researcher_id: uuid.UUID, dataset_id: uuid.UUID) -> AccessRequest | None:
         for request in self._open(
@@ -320,6 +353,7 @@ class RequestService:
             "expires_at": request.expires_at,
             "decision_reason": request.decision_reason,
             "chain": self._context.services.provenance.decision_state(request.id),
+            "models": self._context.services.model_requests.views(request.id),
         }
 
     # Internals

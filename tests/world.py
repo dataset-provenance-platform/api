@@ -4,17 +4,39 @@ import itertools
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
 from fastapi.testclient import TestClient
 from httpx import Response
 
 from app.core.clock import ManualClock
 from app.core.context import Container
+from app.core.sealing import seal
 from app.core.states import ChainState
 from app.integrations.nodes import EpochMetrics, NodeJobStatus
 from app.integrations.training import AggregationStatus, RoundMetrics
+from app.modules.own_models.design import ModelDesign, arrays_of, follow, output_arrays
+from app.modules.own_models.package import Package, write
 from app.worker import loops
-from tests.fakes import RESULT, FakeAggregation, FakeChain, FakeEvaluator, FakeNode, FakeNodes
+from tests.fakes import (
+    LABELS,
+    RESULT,
+    FakeAggregation,
+    FakeChain,
+    FakeEvaluator,
+    FakeNode,
+    FakeNodes,
+)
 
+# Words of a design that must never reach anyone except its researcher
+DESIGN = {
+    "text": {"method": "letter-groups", "entries": 4321, "length": 321},
+    "layers": [
+        {"type": "embedding", "size": 24},
+        {"type": "pooling", "method": "average"},
+        {"type": "dense", "units": 77},
+        {"type": "activation", "function": "gelu"},
+    ],
+}
 PASSWORD = "correct-horse-1"
 USE = "We will train a small classifier to compare sampling methods for a course report. " * 2
 REASON = "This reason is long enough to be accepted."
@@ -148,14 +170,21 @@ class World:
     # Whole flows
 
     def approved(
-        self, owner: "Owner", researcher: User, mode: str = "Compute-to-Data", days: int = 30
+        self,
+        owner: "Owner",
+        researcher: User,
+        mode: str = "Compute-to-Data",
+        days: int = 30,
+        model: dict[str, Any] | None = None,
     ) -> str:
         """A confirmed approval on a new dataset of the owner. Returns the request ID."""
         dataset_id = owner.active_dataset()
-        request_id = ok(
-            researcher.post("/requests", self.request_body(researcher, dataset_id, mode, days))
-        )["id"]
-        ok(owner.user.post(f"/requests/incoming/{request_id}/decision", {"decision": "Approve"}))
+        body = self.request_body(researcher, dataset_id, mode, days)
+        decision: dict[str, Any] = {"decision": "Approve"}
+        if model:
+            body["modelId"], decision["allowModel"] = model["id"], True
+        request_id = ok(researcher.post("/requests", body))["id"]
+        ok(owner.user.post(f"/requests/incoming/{request_id}/decision", decision))
         self.work()
         return request_id
 
@@ -173,6 +202,35 @@ class World:
             "acceptLicense": True,
             "licenseReference": dataset["license"]["licenseReference"],
         }
+
+    @staticmethod
+    def model_body(**changes: Any) -> dict[str, Any]:
+        number = next(_numbers)
+        return {
+            "name": f"Topic model {number}",
+            "purpose": "Compares two ways to find the topic of a short news text.",
+            "design": DESIGN,
+        } | changes
+
+    def own_model(self, researcher: User, **changes: Any) -> dict[str, Any]:
+        """A saved design of the researcher."""
+        return ok(researcher.post("/models", self.model_body(**changes)), 201)
+
+    def own_body(self, request_id: str, model: dict[str, Any], **values: float) -> dict[str, Any]:
+        body = self.c2d_body(request_id, **values)
+        return body | {"templateId": "own-design", "modelId": model["id"]}
+
+    @staticmethod
+    def trained() -> bytes:
+        """The result file of the own model, as a node writes it."""
+        design = ModelDesign.model_validate(DESIGN)
+        stages, _ = follow(design)
+        shapes = arrays_of(stages) | output_arrays(stages, len(LABELS))
+        weights = {name: np.full(shape, 0.5, np.float32) for name, shape in shapes.items()}
+        return write(Package(design, "", weights, LABELS))
+
+    def sealed_result(self, job_id: str, content: bytes) -> bytes:
+        return seal(self.container.model_box.results.public, content, job_id)
 
     @staticmethod
     def c2d_body(request_id: str, **parameters: float) -> dict[str, Any]:

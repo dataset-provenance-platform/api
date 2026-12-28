@@ -9,7 +9,15 @@ from app.core.errors import Conflict, Gone, NotFound, UpstreamUnavailable
 from app.core.hashing import chain_id, pseudonym_hash
 from app.core.pagination import paginate
 from app.core.schemas import PAGE_SIZE, ChainView, Page
-from app.core.states import ChainEvent, ChainState, DatasetState, RequestState, Role, move
+from app.core.states import (
+    ChainEvent,
+    ChainState,
+    DatasetState,
+    ModelRequestState,
+    RequestState,
+    Role,
+    move,
+)
 from app.integrations.chain import ChainUnavailable
 from app.modules.audit.actions import Action
 from app.modules.audit.service import day_range
@@ -51,6 +59,8 @@ def label(record: BlockchainRecord) -> str:
             return f"Access request: {arguments['decision']}"
         case ChainEvent.RECORD_JOB_EVENT:
             return f"Training job: {arguments['eventType']}"
+        case ChainEvent.RECORD_MODEL_DECISION:
+            return f"Researcher's model: {arguments['decision']}"
 
 
 class ProvenanceService:
@@ -115,6 +125,21 @@ class ProvenanceService:
             access_request_id=request.id,
         )
 
+    def record_model_decision(
+        self, request: AccessRequest, model_ref: str, decision: ModelRequestState
+    ) -> None:
+        """Sent after the access decision, because records of a dataset keep their order."""
+        self._queue(
+            ChainEvent.RECORD_MODEL_DECISION,
+            request.dataset_id,
+            {
+                "requestId": chain_id(request.id),
+                "modelRef": model_ref,
+                "decision": decision.value,
+            },
+            access_request_id=request.id,
+        )
+
     def record_job_event(
         self, job: TrainingJob, requests: Iterable[AccessRequest], event_type: str
     ) -> None:
@@ -164,7 +189,17 @@ class ProvenanceService:
         )
 
     def decision_state(self, request_id: uuid.UUID) -> ChainView | None:
-        return self._latest(BlockchainRecord.access_request_id == request_id)
+        return self._latest(
+            BlockchainRecord.access_request_id == request_id,
+            BlockchainRecord.event == ChainEvent.RECORD_DECISION,
+        )
+
+    def model_state(self, request_id: uuid.UUID, model_ref: str) -> ChainView | None:
+        return self._latest(
+            BlockchainRecord.access_request_id == request_id,
+            BlockchainRecord.event == ChainEvent.RECORD_MODEL_DECISION,
+            BlockchainRecord.arguments["modelRef"].astext == model_ref,
+        )
 
     def job_states(self, job_id: uuid.UUID) -> list[ChainView]:
         records = self._session.scalars(
@@ -231,6 +266,7 @@ class ProvenanceService:
                     else None,
                     job_id=job.id if job else None,
                     result_hash=record.arguments.get("resultHash"),
+                    model_reference=record.arguments.get("modelRef"),
                 )
             )
         title = services.datasets.current_version(dataset).title

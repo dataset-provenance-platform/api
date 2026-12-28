@@ -31,11 +31,15 @@ from app.modules.jobs.router import router as jobs
 from app.modules.licenses.router import router as licenses
 from app.modules.nodes.router import router as nodes
 from app.modules.notifications.router import router as notifications
+from app.modules.own_models.router import router as own_models
 from app.modules.provenance.router import router as provenance
 from app.modules.requests.router import router as requests
 from app.modules.results.router import router as results
 
 logger = logging.getLogger("app.http")
+
+# The largest body holds the starting weights of a model in Base64 (OM-05).
+MAX_BODY_BYTES = 30_000_000
 
 ERRORS: dict[int | str, dict[str, Any]] = {
     400: {"model": ErrorBody, "description": "The request could not be read"},
@@ -86,6 +90,7 @@ def describe_api() -> FastAPI:
         nodes,
         licenses,
         requests,
+        own_models,
         jobs,
         results,
         provenance,
@@ -118,7 +123,11 @@ async def _trace(request: Request, call_next: Callable[[Request], Awaitable[Resp
     """Give each request a correlation ID and log it without its body or query."""
     request.state.correlation_id = new_correlation_id()
     started = time.perf_counter()
-    response = await call_next(request)
+    size = request.headers.get("content-length", "0")
+    if size.isdecimal() and int(size) > MAX_BODY_BYTES:
+        response: Response = _body(request, 413, "too_large", "This is too much data.", [])
+    else:
+        response = await call_next(request)
     response.headers["X-Correlation-Id"] = request.state.correlation_id
     response.headers["X-Content-Type-Options"] = "nosniff"
     # Answers differ per user, so no cache may keep them.

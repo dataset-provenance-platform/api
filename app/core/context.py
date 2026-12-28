@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.core.clock import Clock, SystemClock
 from app.core.config import Settings
 from app.core.database import make_engine, make_session_factory
-from app.core.security import JobTokenSigner, SecretBox
+from app.core.security import JobTokenSigner, ModelBox, SecretBox
 from app.core.states import Role
 from app.integrations.chain import ChainGateway, UnconfiguredChain, Web3Chain
 from app.integrations.nodes import HttpNodeGateway, NodeGateway
@@ -46,6 +46,7 @@ class Container:
     evaluator: EvaluatorGateway
     job_tokens: JobTokenSigner
     secret_box: SecretBox
+    model_box: ModelBox
     sessions: sessionmaker[Session] = field(init=False)
 
     def __post_init__(self) -> None:
@@ -119,13 +120,14 @@ class Context:
 
 
 def build_container(settings: Settings) -> Container:
-    address = settings.resolved_contract_address()
+    address, model_address = settings.contract_addresses()
     chain: ChainGateway = (
         Web3Chain(
             settings.chain_rpc_url,
             settings.chain_id,
             address,
             settings.platform_private_key.get_secret_value(),
+            model_address,
         )
         if address
         else UnconfiguredChain()
@@ -148,4 +150,5 @@ def build_container(settings: Settings) -> Container:
             settings.job_token_private_key_file.read_text(), settings.job_token_minutes
         ),
         secret_box=SecretBox(settings.node_key_encryption_key.get_secret_value()),
+        model_box=ModelBox(settings.model_encryption_key.get_secret_value()),
     )

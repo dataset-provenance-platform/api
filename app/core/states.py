@@ -60,6 +60,24 @@ class ChainState(StrEnum):
     FAILED = "Failed"
 
 
+class ModelRequestState(StrEnum):
+    """An owner's answer to a researcher's own model."""
+
+    PENDING = "Pending"
+    APPROVED = "Approved"
+    REJECTED = "Rejected"
+    # Withdrawn by the researcher, or left open when the access request ended
+    CLOSED = "Closed"
+
+
+class StartingPoint(StrEnum):
+    """Where the first values of an own model come from."""
+
+    RANDOM = "Random values"
+    UPLOADED = "Weights of the researcher"
+    RESULT = "An earlier result"
+
+
 class TrainingMode(StrEnum):
     C2D = "Compute-to-Data"
     FL = "Federated Learning"
@@ -87,6 +105,7 @@ class ChainEvent(StrEnum):
     SET_DATASET_STATUS = "setDatasetStatus"
     RECORD_DECISION = "recordDecision"
     RECORD_JOB_EVENT = "recordJobEvent"
+    RECORD_MODEL_DECISION = "recordModelDecision"
 
 
 OPEN_REQUEST_STATES = (RequestState.PENDING, RequestState.APPROVED)
@@ -126,6 +145,13 @@ _TRANSITIONS: dict[type[StrEnum], dict[Any, set[Any]]] = {
     JobState: {
         JobState.QUEUED: {JobState.RUNNING, JobState.FAILED, JobState.CANCELLED},
         JobState.RUNNING: {JobState.COMPLETED, JobState.FAILED, JobState.CANCELLED},
+    },
+    ModelRequestState: {
+        ModelRequestState.PENDING: {
+            ModelRequestState.APPROVED,
+            ModelRequestState.REJECTED,
+            ModelRequestState.CLOSED,
+        },
     },
     ChainState: {
         ChainState.PENDING: {ChainState.CONFIRMED, ChainState.FAILED},

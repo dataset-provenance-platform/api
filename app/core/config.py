@@ -25,6 +25,9 @@ class Settings(BaseSettings):
     chain_id: int = 31337
     contract_address: str = ""
     contract_address_file: Path | None = None
+    # The second contract keeps the owners' decisions about researchers' own models.
+    model_contract_address: str = ""
+    model_contract_address_file: Path | None = None
     platform_private_key: SecretStr
     chain_poll_seconds: float = 1.0
     chain_retry_delays: tuple[int, ...] = (2, 4, 8)
@@ -35,6 +38,9 @@ class Settings(BaseSettings):
     job_token_minutes: int = 5
     node_timeout_seconds: float = 8.0
     allow_insecure_http: bool = True
+
+    # Researchers' own models: encrypts them in the database, and their results (32 bytes, Base64)
+    model_encryption_key: SecretStr
 
     # Training services
     aggregation_url: str
@@ -59,13 +65,19 @@ class Settings(BaseSettings):
     housekeeping_interval_seconds: float = 15.0
     log_level: str = "INFO"
 
-    def resolved_contract_address(self) -> str:
-        """Address from the environment, or from the file written by the deploy script."""
-        if self.contract_address:
-            return self.contract_address
-        if self.contract_address_file and self.contract_address_file.exists():
-            return self.contract_address_file.read_text().strip()
-        return ""
+    def contract_addresses(self) -> tuple[str, str]:
+        """The registry and the model contract. Empty when a contract is not deployed yet."""
+        return (
+            _address(self.contract_address, self.contract_address_file),
+            _address(self.model_contract_address, self.model_contract_address_file),
+        )
+
+
+def _address(address: str, file: Path | None) -> str:
+    """From the environment, or from the file written by the deploy script."""
+    if not address and file and file.exists():
+        return file.read_text().strip()
+    return address
 
 
 @lru_cache

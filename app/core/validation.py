@@ -5,8 +5,16 @@ from typing import Any
 
 def explain(error: dict[str, Any]) -> dict[str, str]:
     """The field in the JSON body and a sentence a user can act on."""
-    path = [str(part) for part in error["loc"] if part not in ("body", "query", "path")]
-    return {"field": ".".join(path), "message": _message(error)}
+    path = [part for part in error["loc"] if part not in ("body", "query", "path")]
+    return {"field": ".".join(map(str, _without_layer_type(path))), "message": _message(error)}
+
+
+def _without_layer_type(path: list[str | int]) -> list[str | int]:
+    """Pydantic names the type of a layer after its position. The JSON body has no such level."""
+    if "layers" in path:
+        after = path.index("layers") + 2
+        return path[:after] + path[after + 1 :]
+    return path
 
 
 def _message(error: dict[str, Any]) -> str:
@@ -28,11 +36,14 @@ def _message(error: dict[str, Any]) -> str:
         case "enum" | "literal_error":
             return "Choose one of the listed values."
         case "too_short":
-            return "Choose at least one."
+            minimum = context["min_length"]
+            return "Choose at least one." if minimum == 1 else f"Choose at least {minimum}."
         case "too_long":
             return f"Choose at most {context['max_length']}."
         case "string_pattern_mismatch":
             return "This value does not have the expected format."
+        case "union_tag_invalid" | "union_tag_not_found":
+            return "This kind of layer does not exist."
         case "extra_forbidden":
             return "This field is not accepted."
         case "json_invalid":

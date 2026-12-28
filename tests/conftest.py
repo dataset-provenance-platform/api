@@ -1,4 +1,5 @@
 import os
+from base64 import b64encode
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -15,7 +16,7 @@ from app.core.clock import ManualClock
 from app.core.config import Settings
 from app.core.context import Container
 from app.core.database import Base, make_engine
-from app.core.security import JobTokenSigner, SecretBox
+from app.core.security import JobTokenSigner, ModelBox, SecretBox
 from app.install import install_reference_data
 from app.main import create_app
 from app.modules.accounts.schemas import AdministratorCreation
@@ -64,12 +65,14 @@ def container(engine: Engine, signing_key: Ed25519PrivateKey, tmp_path: Path) ->
         names = ", ".join(table.name for table in Base.metadata.sorted_tables)
         connection.execute(text(f"TRUNCATE {names}"))
     encryption_key = Fernet.generate_key().decode()
+    model_key = b64encode(os.urandom(32)).decode()
     settings = Settings(
         _env_file=None,
         database_url=engine.url.render_as_string(hide_password=False),
         chain_rpc_url="http://unused",
         platform_private_key="0x" + "11" * 32,
         node_key_encryption_key=encryption_key,
+        model_encryption_key=model_key,
         job_token_private_key_file=tmp_path / "unused.pem",
         aggregation_url="http://unused",
         aggregation_key="unused",
@@ -94,6 +97,7 @@ def container(engine: Engine, signing_key: Ed25519PrivateKey, tmp_path: Path) ->
         evaluator=FakeEvaluator(),
         job_tokens=JobTokenSigner(pem, settings.job_token_minutes),
         secret_box=SecretBox(encryption_key),
+        model_box=ModelBox(model_key),
     )
 
 

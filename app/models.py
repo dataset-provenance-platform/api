@@ -14,6 +14,7 @@ from app.modules.jobs.models import (
 from app.modules.licenses.models import DatasetLicense, LicenseTemplateVersion
 from app.modules.nodes.models import OwnerNode
 from app.modules.notifications.models import Notification
+from app.modules.own_models.models import ModelRequest, OwnModel
 from app.modules.provenance.models import BlockchainRecord
 from app.modules.requests.models import AccessRequest
 
@@ -26,7 +27,9 @@ __all__ = [
     "DatasetLicense",
     "DatasetVersion",
     "LicenseTemplateVersion",
+    "ModelRequest",
     "Notification",
+    "OwnModel",
     "OwnerNode",
     "PlatformSetting",
     "ServiceHealth",

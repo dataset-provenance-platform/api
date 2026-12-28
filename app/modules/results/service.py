@@ -9,6 +9,8 @@ from app.core.states import JobState
 from app.modules.audit.actions import Action
 from app.modules.jobs.models import TrainingJob
 from app.modules.licenses.service import describe as describe_license
+from app.modules.own_models.package import read_result
+from app.modules.own_models.pytorch_code import write_code
 from app.modules.results.schemas import DatasetLicenseView, ResultView
 
 
@@ -19,20 +21,30 @@ class ResultService:
         self._context = context
         self._folder = Path(context.settings.artifact_dir)
 
-    def store_model(self, job_id: uuid.UUID, model: bytes) -> tuple[str, str]:
-        """Save the model file and return its name and SHA-256 hash (FR-104)."""
+    def store_model(self, job: TrainingJob, model: bytes) -> tuple[str, str]:
+        """Save the model file and return its name and SHA-256 hash (FR-104).
+
+        The file of an own model contains its design, so it is stored encrypted (OM-07).
+        """
         self._folder.mkdir(parents=True, exist_ok=True)
-        name = f"{job_id}.npz"
+        name = f"{job.id}.npz"
+        content = model
+        if job.own_model_id:
+            name += ".encrypted"
+            content = self._context.container.model_box.seal(model, name)
         partial = self._folder / f"{name}.partial"
-        partial.write_bytes(model)
+        partial.write_bytes(content)
         partial.replace(self._folder / name)
         return name, sha256_hex(model)
 
-    def model_path(self, job: TrainingJob) -> Path:
+    def read_model(self, job: TrainingJob) -> bytes:
         path = self._folder / (job.model_file or "")
         if not job.model_file or not path.is_file():
             raise NotFound("The model file is no longer stored.")
-        return path
+        content = path.read_bytes()
+        if job.own_model_id:
+            return self._context.container.model_box.open(content, path.name)
+        return content
 
     def view(self, job_id: uuid.UUID) -> ResultView:
         job = self._completed(job_id)
@@ -66,12 +78,19 @@ class ResultService:
             result_hash=job.result_hash or "",
             metrics=services.jobs.metrics(job),
             licenses=licenses,
+            own_model=services.own_models.reference(job.own_model_id),
         )
 
-    def download_model(self, job_id: uuid.UUID) -> Path:
-        path = self.model_path(self._completed(job_id))
+    def download_model(self, job_id: uuid.UUID) -> bytes:
+        content = self.read_model(self._completed(job_id))
         self._context.services.audit.record(Action.MODEL_DOWNLOAD, target=str(job_id))
-        return path
+        return content
+
+    def code(self, job_id: uuid.UUID) -> str:
+        """PyTorch code that loads the model file and gives the same answers (OM-17)."""
+        job = self._completed(job_id)
+        design = read_result(self.read_model(job))[0] if job.own_model_id else None
+        return write_code(job.template_id, design)
 
     def download_metrics(self, job_id: uuid.UUID) -> dict[str, Any]:
         """The metrics file: aggregate values only (FR-103a, NFR-SEC-008)."""

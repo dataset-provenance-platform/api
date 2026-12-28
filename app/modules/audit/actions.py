@@ -15,6 +15,8 @@ class Action(StrEnum):
     TRANSACTION_RETRY = "transaction-retry"
     VERIFICATION_MISMATCH = "verification-mismatch"
     CHAIN_CHECK = "chain-check"
+    OWN_MODEL_CREATE = "own-model-create"
+    OWN_MODEL_DELETE = "own-model-delete"
     MODEL_DOWNLOAD = "model-download"
     METRICS_DOWNLOAD = "metrics-download"
     ACCOUNT_CREATE = "account-create"

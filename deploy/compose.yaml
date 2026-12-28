@@ -20,8 +20,10 @@ x-api: &api
     DATABASE_URL: postgresql+pg8000://platform:${POSTGRES_PASSWORD:?}@database:5432/platform
     CHAIN_RPC_URL: http://chain:8545
     CONTRACT_ADDRESS_FILE: /data/contract/address
+    MODEL_CONTRACT_ADDRESS_FILE: /data/contract/model-address
     PLATFORM_PRIVATE_KEY: ${PLATFORM_PRIVATE_KEY:?}
     NODE_KEY_ENCRYPTION_KEY: ${NODE_KEY_ENCRYPTION_KEY:?}
+    MODEL_ENCRYPTION_KEY: ${MODEL_ENCRYPTION_KEY:?}
     JOB_TOKEN_PRIVATE_KEY_FILE: /data/signing-key/private.pem
     AGGREGATION_URL: http://aggregation:7000
     AGGREGATION_KEY: ${AGGREGATION_KEY:?}
@@ -66,6 +68,7 @@ x-node-environment: &node-environment
   WORK_DIR: /work
   CHAIN_RPC_URL: http://chain:8545
   CONTRACT_ADDRESS_FILE: /data/contract/address
+  MODEL_CONTRACT_ADDRESS_FILE: /data/contract/model-address
   CLOCK_OFFSET_SECONDS: ${CLOCK_OFFSET_SECONDS:-0}
 
 services:
@@ -167,7 +170,7 @@ services:
       timeout: 5s
       retries: 24
 
-  # Runs once at every start: deploys the contract if the chain does not have it yet.
+  # Runs once at every start: deploys each contract that the chain does not have yet.
   contract:
     <<: *hardened
     image: provenance/chain
@@ -176,6 +179,7 @@ services:
     environment:
       CHAIN_RPC_URL: http://chain:8545
       CONTRACT_ADDRESS_FILE: /data/address
+      MODEL_CONTRACT_ADDRESS_FILE: /data/model-address
       PLATFORM_PRIVATE_KEY: ${PLATFORM_PRIVATE_KEY:?}
     tmpfs: [/tmp, "/home/node:uid=1000"]
     volumes: [contract:/data]

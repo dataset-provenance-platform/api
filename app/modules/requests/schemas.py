@@ -7,6 +7,7 @@ from app.core.schemas import Body, ChainView, Schema, UtcTime
 from app.core.states import RequestState, ResearchCategory, TrainingMode
 from app.core.text import shared_text
 from app.modules.licenses.schemas import LicenseView
+from app.modules.own_models.schemas import RequestModelView
 
 
 class RequestSubmission(Body):
@@ -19,6 +20,9 @@ class RequestSubmission(Body):
     license_reference: str = Field(
         pattern=r"^[0-9a-f]{64}$", description="Reference of the exact license that was shown"
     )
+    model_id: uuid.UUID | None = Field(
+        default=None, description="An own model to train. Installed templates need no permission."
+    )
 
 
 class DecisionKind(StrEnum):
@@ -29,6 +33,18 @@ class DecisionKind(StrEnum):
 class Decision(Body):
     decision: DecisionKind
     approved_days: int | None = Field(default=None, ge=7, le=90)
+    reason: shared_text(20, 500) | None = None  # type: ignore[valid-type]
+    # Needed when an approved request names a model of the researcher
+    allow_model: bool | None = None
+    model_reason: shared_text(20, 500) | None = None  # type: ignore[valid-type]
+
+
+class ModelQuestion(Body):
+    model_id: uuid.UUID
+
+
+class ModelDecision(Body):
+    decision: DecisionKind
     reason: shared_text(20, 500) | None = None  # type: ignore[valid-type]
 
 
@@ -54,6 +70,8 @@ class RequestView(Schema):
     expires_at: UtcTime | None
     decision_reason: str | None
     chain: ChainView | None
+    # Own models of the researcher that this request is about, the newest first
+    models: list[RequestModelView]
 
 
 class ResearcherRequestView(RequestView):

@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.core.clock import Clock
+from app.core.sealing import ServiceKey
 from app.core.states import ChainEvent
 from app.integrations.chain import (
     ChainStatus,
@@ -45,7 +46,7 @@ RESULT = {
 
 
 class FakeChain:
-    """Follows the rules of ProvenanceRegistry.sol."""
+    """Follows the rules of ProvenanceRegistry.sol and ModelApprovals.sol."""
 
     def __init__(self, clock: Clock) -> None:
         self.clock = clock
@@ -54,6 +55,7 @@ class FakeChain:
         self.datasets: dict[str, dict[str, Any]] = {}
         self.fingerprints: dict[str, str] = {}
         self.decisions: dict[str, dict[str, Any]] = {}
+        self.models: dict[tuple[str, str], str] = {}
         self.events: list[tuple[str, dict[str, Any]]] = []
         self.receipts: dict[str, Receipt] = {}
         self.nonce = 0
@@ -76,6 +78,10 @@ class FakeChain:
             raise ContractReverted("UnknownDataset")
         if event is ChainEvent.RECORD_JOB_EVENT and a["requestId"] not in self.decisions:
             raise ContractReverted("UnknownRequest")
+        if event is ChainEvent.RECORD_MODEL_DECISION:
+            assert set(a) == {"requestId", "modelRef", "decision"}
+            if a["decision"] == "Approved" and not self.is_approved(a["requestId"]):
+                raise ContractReverted("AccessNotApproved")
 
     def status(self) -> ChainStatus:
         self._check()
@@ -106,6 +112,8 @@ class FakeChain:
             self.datasets[a["datasetId"]]["status"] = a["status"]
         elif event is ChainEvent.RECORD_DECISION:
             self.decisions[a["requestId"]] = a
+        elif event is ChainEvent.RECORD_MODEL_DECISION:
+            self.models[a["requestId"], a["modelRef"]] = a["decision"]
         self.nonce += 1
         self.events.append((event, a))
         transaction_hash = "0x" + hashlib.sha256(raw).hexdigest()
@@ -124,6 +132,10 @@ class FakeChain:
             and self.clock.now().timestamp() < decision["expiresAt"]
             and self.datasets[decision["datasetId"]]["status"] == "Active"
         )
+
+    def is_model_approved(self, request_id: str, model_ref: str) -> bool:
+        approved = self.is_approved(request_id)
+        return approved and self.models.get((request_id, model_ref)) == "Approved"
 
     def fingerprint_exists(self, fingerprint: str) -> bool:
         self._check()
@@ -157,6 +169,9 @@ class FakeNode:
     orders: dict[str, dict[str, Any]] = field(default_factory=dict)
     statuses: dict[str, NodeJobStatus] = field(default_factory=dict)
     cancelled: list[str] = field(default_factory=list)
+    # Encrypts own models for this node, as in the real one
+    key: ServiceKey = field(default_factory=ServiceKey)
+    results: dict[str, bytes] = field(default_factory=dict)
 
 
 class FakeNodes:
@@ -187,7 +202,12 @@ class FakeNodes:
 
     def health(self, address: NodeAddress) -> NodeHealth:
         node = self._get(address)
-        return NodeHealth(agent_version="1.0.0", node_id=node.agent_id, free_disk_bytes=10**9)
+        return NodeHealth(
+            agent_version="1.0.0",
+            node_id=node.agent_id,
+            free_disk_bytes=10**9,
+            model_key=node.key.public,
+        )
 
     def datasets(self, address: NodeAddress) -> list[DatasetFacts]:
         return list(self._get(address).datasets.values())
@@ -209,8 +229,7 @@ class FakeNodes:
         return node.statuses[str(job_id)]
 
     def model(self, address: NodeAddress, job_id: uuid.UUID) -> bytes:
-        self._get(address)
-        return MODEL
+        return self._get(address).results.get(str(job_id), MODEL)
 
     def cancel(self, address: NodeAddress, job_id: uuid.UUID) -> None:
         self._get(address).cancelled.append(str(job_id))
@@ -223,6 +242,8 @@ class FakeAggregation:
         self.started: list[dict[str, Any]] = []
         self.began: dict[str, list[str]] = {}
         self.cancelled: list[str] = []
+        self.key = ServiceKey()
+        self.results: dict[str, bytes] = {}
 
     def _check(self) -> None:
         if self.down:
@@ -230,7 +251,7 @@ class FakeAggregation:
 
     def health(self) -> dict[str, Any]:
         self._check()
-        return {"version": "1.0.0"}
+        return {"version": "1.0.0", "modelKey": self.key.public}
 
     def start(self, body: dict[str, Any]) -> None:
         self._check()
@@ -246,7 +267,7 @@ class FakeAggregation:
         return self.jobs[str(job_id)]
 
     def model(self, job_id: uuid.UUID) -> bytes:
-        return MODEL
+        return self.results.get(str(job_id), MODEL)
 
     def cancel(self, job_id: uuid.UUID) -> None:
         self._check()
@@ -258,11 +279,12 @@ class FakeEvaluator:
         self.down = False
         self.outcome = EvaluationStatus(state="Running")
         self.started: list[tuple[dict[str, Any], bytes]] = []
+        self.key = ServiceKey()
 
     def health(self) -> dict[str, Any]:
         if self.down:
             raise TrainingServiceUnavailable("ConnectError")
-        return {"version": "1.0.0"}
+        return {"version": "1.0.0", "modelKey": self.key.public}
 
     def start(self, body: dict[str, Any], model: bytes) -> None:
         if self.down:

@@ -19,6 +19,8 @@ from app.modules.jobs.service import JobService
 from app.modules.licenses.service import LicenseService
 from app.modules.nodes.service import NodeService
 from app.modules.notifications.service import NotificationService
+from app.modules.own_models.requests import ModelRequestService
+from app.modules.own_models.service import OwnModelService
 from app.modules.provenance.outbox import Outbox
 from app.modules.provenance.service import ProvenanceService
 from app.modules.requests.service import RequestService
@@ -74,6 +76,10 @@ class Services:
         return LicenseService(self._context)
 
     @cached_property
+    def model_requests(self) -> ModelRequestService:
+        return ModelRequestService(self._context)
+
+    @cached_property
     def nodes(self) -> NodeService:
         return NodeService(self._context)
 
@@ -84,6 +90,10 @@ class Services:
     @cached_property
     def outbox(self) -> Outbox:
         return Outbox(self._context)
+
+    @cached_property
+    def own_models(self) -> OwnModelService:
+        return OwnModelService(self._context)
 
     @cached_property
     def provenance(self) -> ProvenanceService:

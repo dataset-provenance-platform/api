@@ -16,13 +16,17 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with: { path: api }
-      # The live-chain test runs the real contract. A change to both repositories uses one branch
-      # name in both. Without such a branch, main is used.
-      - name: Get the contracts
+      # The live-chain test runs the real contracts, and another test compares the rules for own
+      # models with those of the nodes. A change to several repositories uses one branch name in
+      # all of them. Without such a branch, main is used.
+      - name: Get the contracts and the training services
         env:
           BRANCH: ${{ github.head_ref || 'main' }}
-          URL: https://github.com/dataset-provenance-platform/contracts.git
-        run: git clone --depth 1 --branch "$BRANCH" "$URL" contracts || git clone --depth 1 "$URL" contracts
+          URL: https://github.com/dataset-provenance-platform
+        run: |
+          for name in contracts federated-learning; do
+            git clone --depth 1 --branch "$BRANCH" "$URL/$name.git" "$name" || git clone --depth 1 "$URL/$name.git" "$name"
+          done
       - uses: actions/setup-node@v5
         with: { node-version: 24 }
       - run: npm ci && npx hardhat build
